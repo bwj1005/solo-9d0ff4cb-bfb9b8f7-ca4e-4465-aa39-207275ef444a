@@ -41,6 +41,7 @@ class Store:
                 "version": 1,
                 "created_at": _now(),
                 "registrations": {},
+                "simulations": {},
             }
             self._topologies[rec["id"]] = rec
             return rec
@@ -83,3 +84,22 @@ class Store:
     def append_history(self, reg: dict, entry: dict) -> None:
         with self._lock:
             reg["history"].append(entry)
+
+    # -- transfer trial runs ----------------------------------------------
+    def create_simulation(self, topo: dict, simulation) -> dict:
+        with self._lock:
+            rec = {
+                "id": _new_id(),
+                "topology_id": topo["id"],
+                "topology_version": topo["version"],
+                "created_at": _now(),
+                "simulation": simulation,
+            }
+            topo["simulations"][rec["id"]] = rec
+            return rec
+
+    def get_simulation(self, topo: dict, simulation_id: str) -> Optional[dict]:
+        return topo["simulations"].get(simulation_id)
+
+    def list_simulations(self, topo: dict) -> list[dict]:
+        return list(topo["simulations"].values())

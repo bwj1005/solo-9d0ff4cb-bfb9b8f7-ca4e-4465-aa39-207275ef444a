@@ -5,7 +5,6 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
-
 class EdgeIn(BaseModel):
     source: str = Field(min_length=1, examples=["A"])
     target: str = Field(min_length=1, examples=["B"])
@@ -100,3 +99,122 @@ class RevalidateResponse(BaseModel):
     deviation: Optional[DeviationModel]
     alternative: Optional[PlanResponse]
     detail: str
+
+
+# ---------------------------------------------------------------------------
+# Offline transfer trial runs
+# ---------------------------------------------------------------------------
+class SimulationFlowIn(BaseModel):
+    registration_id: str = Field(
+        min_length=1, description="A registered line on this topology."
+    )
+    start_time: float = Field(
+        ge=0,
+        description="Transfer start instant in minutes (window origin = 0).",
+        examples=[0.0],
+    )
+    volume: float = Field(
+        gt=0, description="Data volume to transfer, e.g. GB.", examples=[100.0]
+    )
+
+
+class BandwidthPoint(BaseModel):
+    time: float = Field(
+        ge=0,
+        description="Change instant in minutes. The first point must be at 0.",
+        examples=[0.0],
+    )
+    available_bandwidth: float = Field(
+        ge=0,
+        description="Available bandwidth from this instant on, e.g. GB/minute.",
+        examples=[10.0],
+    )
+
+
+class LinkBandwidthSchedule(BaseModel):
+    source: str = Field(min_length=1)
+    target: str = Field(min_length=1)
+    schedule: list[BandwidthPoint] = Field(
+        min_length=1,
+        description=(
+            "Piecewise-constant available bandwidth of this directed link. "
+            "Times must be strictly increasing, starting at 0."
+        ),
+    )
+
+
+class SimulationCreate(BaseModel):
+    flows: list[SimulationFlowIn] = Field(
+        min_length=1,
+        max_length=8,
+        description="At most 8 registered, acyclic dedicated lines.",
+    )
+    link_schedules: list[LinkBandwidthSchedule] = Field(
+        min_length=1,
+        description="Bandwidth schedule of every directed link the lines use.",
+    )
+    window_end: Optional[float] = Field(
+        default=None,
+        ge=0,
+        description="Optional backup-window end (minutes); used for the "
+        "remaining-data estimate in the default snapshot.",
+    )
+    query_time: Optional[float] = Field(
+        default=None,
+        ge=0,
+        description="Instant to report in the response snapshot (defaults to "
+        "the window end, else the last event).",
+    )
+
+
+class SnapshotFlow(BaseModel):
+    registration_id: str
+    path: list[str]
+    status: Literal["active", "paused", "completed", "waiting"]
+    rate: float = Field(description="Current per-hop rate, same on every hop.")
+    transmitted: float
+    remaining: float
+    start_time: float
+    volume: float
+    completed_at: Optional[float]
+
+
+class SnapshotLinkCapacity(BaseModel):
+    source: str
+    target: str
+    available_bandwidth: float
+
+
+class SimulationSnapshot(BaseModel):
+    time: float
+    checkpoint_time: float
+    window_end: Optional[float]
+    link_capacity: list[SnapshotLinkCapacity]
+    flows: list[SnapshotFlow]
+
+
+class SimulationCheckpoint(BaseModel):
+    time: float
+    events: list[str]
+    link_capacity: list[SnapshotLinkCapacity]
+    flows: list[SnapshotFlow]
+
+
+class SimulationResponse(BaseModel):
+    id: str
+    topology_id: str
+    topology_version: int
+    window_end: Optional[float]
+    final_time: float
+    created_at: str
+    snapshot: SimulationSnapshot
+    checkpoints: list[SimulationCheckpoint]
+
+
+class SimulationListItem(BaseModel):
+    id: str
+    topology_id: str
+    topology_version: int
+    window_end: Optional[float]
+    final_time: float
+    created_at: str

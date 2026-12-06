@@ -11,8 +11,23 @@ from .models import (
     RegistrationCreate,
     RegistrationResponse,
     RevalidateResponse,
+    SimulationCheckpoint,
+    SimulationCreate,
+    SimulationListItem,
+    SimulationResponse,
+    SimulationSnapshot,
+    SnapshotFlow,
+    SnapshotLinkCapacity,
     TopologyCreate,
     TopologyResponse,
+)
+from .simulation import (
+    FlowSpec,
+    SimError,
+    checkpoint_view,
+    run_simulation,
+    snapshot_at,
+    validate_flow_path,
 )
 from .sr import Graph, GraphError, Segment, plan, revalidate, validate_stack
 from .store import Store
@@ -46,6 +61,15 @@ def _registration_or_404(topo: dict, registration_id: str) -> dict:
             status_code=404, detail=f"unknown registration {registration_id!r}"
         )
     return reg
+
+
+def _simulation_or_404(topo: dict, simulation_id: str) -> dict:
+    rec = store.get_simulation(topo, simulation_id)
+    if rec is None:
+        raise HTTPException(
+            status_code=404, detail=f"unknown simulation {simulation_id!r}"
+        )
+    return rec
 
 
 def _topology_response(rec: dict) -> TopologyResponse:
@@ -231,3 +255,146 @@ def revalidate_registration(topology_id: str, registration_id: str) -> Revalidat
         alternative=alternative,
         detail=detail,
     )
+
+
+# ---------------------------------------------------------------------------
+# Offline transfer trial runs
+# ---------------------------------------------------------------------------
+def _snapshot_response(sim, time: float) -> SimulationSnapshot:
+    snap = snapshot_at(sim, time)
+    return SimulationSnapshot(
+        time=snap["time"],
+        checkpoint_time=snap["checkpoint_time"],
+        window_end=snap["window_end"],
+        link_capacity=[SnapshotLinkCapacity(**c) for c in snap["link_capacity"]],
+        flows=[SnapshotFlow(**f) for f in snap["flows"]],
+    )
+
+
+def _simulation_response(rec: dict, query_time: float | None = None) -> SimulationResponse:
+    sim = rec["simulation"]
+    if query_time is None:
+        query_time = sim.window_end if sim.window_end is not None else sim.final_time
+    return SimulationResponse(
+        id=rec["id"],
+        topology_id=rec["topology_id"],
+        topology_version=rec["topology_version"],
+        window_end=sim.window_end,
+        final_time=sim.final_time,
+        created_at=rec["created_at"],
+        snapshot=_snapshot_response(sim, query_time),
+        checkpoints=[
+            SimulationCheckpoint(**checkpoint_view(sim, cp)) for cp in sim.checkpoints
+        ],
+    )
+
+
+@app.post(
+    "/topologies/{topology_id}/simulations",
+    status_code=201,
+    response_model=SimulationResponse,
+)
+def create_simulation(topology_id: str, body: SimulationCreate) -> SimulationResponse:
+    """Replay an offline transfer scenario over registered, acyclic lines.
+
+    Pick at most 8 registrations on this topology, give each line its start
+    instant and data volume, and give every directed link the lines traverse
+    a piecewise-constant available-bandwidth schedule (initial value at
+    t = 0, plus change instants).  Active lines share each link under max-min
+    fairness; a zero fair rate pauses a line without losing its progress.
+    The response carries a snapshot (by default at the window end, else at
+    the last event) and every event checkpoint for time-travel queries.
+    """
+    topo = _topology_or_404(topology_id)
+    graph: Graph = topo["graph"]
+
+    try:
+        flows: list[FlowSpec] = []
+        for item in body.flows:
+            reg = store.get_registration(topo, item.registration_id)
+            if reg is None:
+                raise SimError(
+                    f"unknown registration {item.registration_id!r} on this topology"
+                )
+            path = list(reg["path"])
+            validate_flow_path(graph, path)
+            flows.append(
+                FlowSpec(
+                    registration_id=item.registration_id,
+                    path=tuple(path),
+                    start_time=float(item.start_time),
+                    volume=float(item.volume),
+                )
+            )
+
+        schedules: dict[tuple[str, str], list[tuple[float, float]]] = {}
+        for link_schedule in body.link_schedules:
+            key = (link_schedule.source, link_schedule.target)
+            if not graph.has_edge(*key):
+                raise SimError(
+                    f"no link {key[0]!r} -> {key[1]!r} in topology"
+                )
+            if key in schedules:
+                raise SimError(
+                    f"duplicate bandwidth schedule for link {key[0]!r} -> {key[1]!r}"
+                )
+            schedules[key] = [
+                (float(point.time), float(point.available_bandwidth))
+                for point in link_schedule.schedule
+            ]
+
+        window_end = None if body.window_end is None else float(body.window_end)
+        sim = run_simulation(
+            topology_id=topo["id"],
+            topology_version=topo["version"],
+            flows=flows,
+            schedules=schedules,
+            window_end=window_end,
+        )
+    except SimError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rec = store.create_simulation(topo, sim)
+    return _simulation_response(rec, body.query_time)
+
+
+@app.get(
+    "/topologies/{topology_id}/simulations",
+    response_model=list[SimulationListItem],
+)
+def list_simulations(topology_id: str) -> list[SimulationListItem]:
+    topo = _topology_or_404(topology_id)
+    return [
+        SimulationListItem(
+            id=rec["id"],
+            topology_id=rec["topology_id"],
+            topology_version=rec["topology_version"],
+            window_end=rec["simulation"].window_end,
+            final_time=rec["simulation"].final_time,
+            created_at=rec["created_at"],
+        )
+        for rec in store.list_simulations(topo)
+    ]
+
+
+@app.get(
+    "/topologies/{topology_id}/simulations/{simulation_id}",
+    response_model=SimulationResponse,
+)
+def get_simulation(
+    topology_id: str,
+    simulation_id: str,
+    time: float | None = None,
+) -> SimulationResponse:
+    """Fetch a stored trial run; ``time`` selects the queried instant.
+
+    Without ``time`` the snapshot is taken at the window end (or the last
+    event).  Any earlier instant may be queried: rates, remaining volumes
+    and completion times are interpolated between event checkpoints.
+    """
+    topo = _topology_or_404(topology_id)
+    rec = _simulation_or_404(topo, simulation_id)
+    try:
+        return _simulation_response(rec, time)
+    except SimError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
